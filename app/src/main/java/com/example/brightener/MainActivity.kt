@@ -1,13 +1,22 @@
 package com.example.brightener
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.ResultReceiver
 import android.provider.Settings
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -16,6 +25,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import rikka.shizuku.Shizuku
@@ -27,9 +38,14 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingDumpRunnable: Runnable? = null
+
     private var contrast = 1.0f // pivots around 0.5 mid-gray (0.50 - 2.50)
     private var gain = 1.0f     // multiplies every channel (1.00 - 2.50)
     private var lift = 0.0f     // added to every channel (0.000 - 0.150), raises blacks
+    private var overlayOpacity = OverlayService.DEFAULT_OPACITY
+    private var lastFilteredDump = ""
 
     private lateinit var shizukuStatusText: TextView
     private lateinit var authorizeButton: Button
@@ -37,6 +53,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var forceSdrSwitch: SwitchCompat
     private lateinit var brightnessLabel: TextView
     private lateinit var brightnessBar: SeekBar
+    private lateinit var overlaySwitch: SwitchCompat
+    private lateinit var overlayOpacityLabel: TextView
+    private lateinit var overlayOpacityBar: SeekBar
     private lateinit var sfNoteText: TextView
     private lateinit var contrastLabel: TextView
     private lateinit var gainLabel: TextView
@@ -44,8 +63,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contrastBar: SeekBar
     private lateinit var gainBar: SeekBar
     private lateinit var liftBar: SeekBar
+    private lateinit var dumpOutputText: TextView
 
     private var updatingForceSdrSwitch = false
+    private var updatingOverlaySwitch = false
+    private var pendingStartOverlayAfterNotificationPermission = false
 
     private val shizukuPermissionListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -171,6 +193,47 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, sectionGap)
         })
 
+        // --- Overlay black lift (no root) ---
+        root.addView(sectionHeader("Overlay black lift (no root)", dp))
+
+        overlaySwitch = SwitchCompat(this).apply {
+            text = "Enable white black-lift overlay"
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingOverlaySwitch) {
+                    if (isChecked) {
+                        requestStartOverlay()
+                    } else {
+                        stopOverlayService()
+                    }
+                }
+            }
+        }
+        root.addView(overlaySwitch)
+
+        overlayOpacityLabel = TextView(this).apply {
+            setPadding(0, smallGap, 0, 0)
+        }
+        root.addView(overlayOpacityLabel)
+
+        val initialOverlayPct = (OverlayService.currentOpacity * 100f).toInt().coerceIn(0, 50)
+        overlayOpacity = initialOverlayPct / 100f
+        updateOverlayOpacityLabel(initialOverlayPct)
+
+        overlayOpacityBar = slider(max = 50, initial = initialOverlayPct) { pct ->
+            overlayOpacity = pct / 100f
+            updateOverlayOpacityLabel(pct)
+            if (OverlayService.isRunning) {
+                updateRunningOverlayOpacity(overlayOpacity)
+            }
+        }
+        root.addView(overlayOpacityBar)
+
+        root.addView(TextView(this).apply {
+            text = "Draws a touch-through translucent white overlay to lift dark scenes without root."
+            textSize = 12f
+            setPadding(0, 0, 0, sectionGap)
+        })
+
         // --- SurfaceFlinger Color Matrix (Root only on Android 16/17) ---
         root.addView(sectionHeader("SurfaceFlinger Color Matrix (Root Only)", dp))
 
@@ -221,9 +284,58 @@ class MainActivity : AppCompatActivity() {
             }
         }
         root.addView(LinearLayout(this).apply {
-            setPadding(0, smallGap, 0, 0)
+            setPadding(0, smallGap, 0, sectionGap)
             addView(resetButton)
         })
+
+        // --- Diagnostics ---
+        root.addView(sectionHeader("Diagnostics", dp))
+
+        val diagButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, smallGap)
+        }
+        diagButtonRow.addView(Button(this).apply {
+            text = "Dump SurfaceFlinger in 10 s"
+            setOnClickListener {
+                scheduleSurfaceFlingerDump()
+            }
+        })
+        diagButtonRow.addView(Button(this).apply {
+            text = "Copy filtered text"
+            setOnClickListener {
+                copyFilteredDumpToClipboard()
+            }
+        })
+        root.addView(diagButtonRow)
+
+        dumpOutputText = TextView(this).apply {
+            text = "Filtered SurfaceFlinger dump will appear here."
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            val pad = (8 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        val dumpScrollView = object : ScrollView(this) {
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                return super.onTouchEvent(ev)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (260 * dp).toInt()
+            )
+            setBackgroundColor(0x14808080)
+            addView(dumpOutputText)
+        }
+        root.addView(dumpScrollView)
 
         updateMatrixLabels()
 
@@ -233,6 +345,7 @@ class MainActivity : AppCompatActivity() {
 
         refreshShizukuState()
         syncCurrentDisplayState()
+        syncOverlayUiState()
 
         val scrollView = ScrollView(this).apply {
             clipToPadding = false
@@ -258,14 +371,36 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshShizukuState()
         syncCurrentDisplayState()
+        syncOverlayUiState()
     }
 
     override fun onDestroy() {
+        pendingDumpRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDumpRunnable = null
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE &&
+            pendingStartOverlayAfterNotificationPermission
+        ) {
+            pendingStartOverlayAfterNotificationPermission = false
+            if (Settings.canDrawOverlays(this)) {
+                startOverlayService()
+            } else {
+                setOverlaySwitchChecked(false)
+                status.text = "Overlay permission is required before starting black-lift overlay."
+            }
+        }
     }
 
     private fun sectionHeader(title: String, dp: Float): TextView = TextView(this).apply {
@@ -531,8 +666,297 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncOverlayUiState() {
+        setOverlaySwitchChecked(OverlayService.isRunning)
+        val pct = (OverlayService.currentOpacity * 100f).toInt().coerceIn(0, 50)
+        overlayOpacity = pct / 100f
+        overlayOpacityBar.progress = pct
+        updateOverlayOpacityLabel(pct)
+    }
+
+    private fun setOverlaySwitchChecked(checked: Boolean) {
+        updatingOverlaySwitch = true
+        overlaySwitch.isChecked = checked
+        updatingOverlaySwitch = false
+    }
+
+    private fun updateOverlayOpacityLabel(percent: Int) {
+        overlayOpacityLabel.text = String.format(Locale.US, "Overlay opacity: %d%%", percent)
+    }
+
+    private fun requestStartOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            setOverlaySwitchChecked(false)
+            status.text = "Grant 'Display over other apps' permission, then toggle overlay on again."
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingStartOverlayAfterNotificationPermission = true
+            status.text = "Requesting notification permission for overlay service..."
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST_CODE
+            )
+            return
+        }
+
+        startOverlayService()
+    }
+
+    private fun startOverlayService() {
+        val intent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_START
+            putExtra(OverlayService.EXTRA_OPACITY, overlayOpacity)
+        }
+        ContextCompat.startForegroundService(this, intent)
+        setOverlaySwitchChecked(true)
+        status.text = String.format(
+            Locale.US,
+            "Black-lift overlay started (%d%% opacity).",
+            (overlayOpacity * 100f).toInt()
+        )
+    }
+
+    private fun stopOverlayService() {
+        val intent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_STOP
+        }
+        if (OverlayService.isRunning) {
+            startService(intent)
+        } else {
+            stopService(intent)
+        }
+        setOverlaySwitchChecked(false)
+        status.text = "Black-lift overlay stopped."
+    }
+
+    private fun updateRunningOverlayOpacity(opacity: Float) {
+        val intent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_SET_OPACITY
+            putExtra(OverlayService.EXTRA_OPACITY, opacity)
+        }
+        startService(intent)
+        status.text = String.format(
+            Locale.US,
+            "Black-lift overlay opacity: %d%%",
+            (opacity * 100f).toInt()
+        )
+    }
+
+    private fun scheduleSurfaceFlingerDump() {
+        if (!Shizuku.pingBinder()) {
+            status.text = "Shizuku is not running"
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            status.text = "Grant Shizuku permission, then try again"
+            return
+        }
+
+        pendingDumpRunnable?.let { mainHandler.removeCallbacks(it) }
+        status.text = "Switch to Prime Video and play the video now..."
+
+        val task = Runnable {
+            pendingDumpRunnable = null
+            runSurfaceFlingerDumpAsync()
+        }
+        pendingDumpRunnable = task
+        mainHandler.postDelayed(task, SF_DUMP_DELAY_MS)
+    }
+
+    private fun runSurfaceFlingerDumpAsync() {
+        if (!Shizuku.pingBinder()) {
+            status.text = "Dump failed: Shizuku is not running"
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            status.text = "Dump failed: Shizuku permission not granted"
+            return
+        }
+
+        ioExecutor.execute {
+            val result = performSurfaceFlingerDumpBlocking()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result
+                    .onSuccess { dumpResult ->
+                        lastFilteredDump = dumpResult.filteredText
+                        dumpOutputText.text = if (dumpResult.filteredText.isEmpty()) {
+                            "(No matching lines found in ${dumpResult.totalLines} total lines)"
+                        } else {
+                            dumpResult.filteredText
+                        }
+                        status.text = String.format(
+                            Locale.US,
+                            "Dump saved (%s): %d/%d lines -> %s",
+                            dumpResult.method,
+                            dumpResult.filteredLineCount,
+                            dumpResult.totalLines,
+                            dumpResult.savedPath
+                        )
+                    }
+                    .onFailure { e ->
+                        status.text = "SurfaceFlinger dump failed: ${e.javaClass.simpleName}: ${e.message}"
+                    }
+            }
+        }
+    }
+
+    private data class DumpResult(
+        val savedPath: String,
+        val totalLines: Int,
+        val filteredLineCount: Int,
+        val filteredText: String,
+        val method: String
+    )
+
+    private fun performSurfaceFlingerDumpBlocking(): Result<DumpResult> {
+        val sfBinder = SystemServiceHelper.getSystemService("SurfaceFlinger")
+            ?: return Result.failure(IllegalStateException("SurfaceFlinger service not found"))
+
+        val wrapped = ShizukuBinderWrapper(sfBinder)
+        val tmpFile = File.createTempFile("sf_dump_", ".txt", cacheDir)
+        var methodUsed = "binder.dump"
+        var dumpError: Throwable? = null
+
+        try {
+            // Primary attempt: binder.dump() through ShizukuBinderWrapper
+            try {
+                ParcelFileDescriptor.open(
+                    tmpFile,
+                    ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_READ_WRITE or
+                        ParcelFileDescriptor.MODE_TRUNCATE
+                ).use { pfd ->
+                    wrapped.dump(pfd.fileDescriptor, arrayOf())
+                }
+            } catch (t: Throwable) {
+                dumpError = t
+            }
+
+            // Fallback: manual transact with IBinder.DUMP_TRANSACTION
+            if (dumpError != null || tmpFile.length() == 0L) {
+                methodUsed = "DUMP_TRANSACTION"
+                val data = Parcel.obtain()
+                val reply = Parcel.obtain()
+                try {
+                    ParcelFileDescriptor.open(
+                        tmpFile,
+                        ParcelFileDescriptor.MODE_CREATE or
+                            ParcelFileDescriptor.MODE_READ_WRITE or
+                            ParcelFileDescriptor.MODE_TRUNCATE
+                    ).use { pfd ->
+                        data.writeFileDescriptor(pfd.fileDescriptor)
+                        data.writeStringArray(arrayOf())
+                        val ok = wrapped.transact(IBinder.DUMP_TRANSACTION, data, reply, 0)
+                        reply.readException()
+                        if (!ok) {
+                            val primaryMsg = dumpError?.let { " (dump() error: ${it.message})" } ?: ""
+                            return Result.failure(
+                                IllegalStateException("SurfaceFlinger DUMP_TRANSACTION returned false$primaryMsg")
+                            )
+                        }
+                    }
+                } catch (fallbackError: Throwable) {
+                    if (dumpError != null) {
+                        fallbackError.addSuppressed(dumpError)
+                    }
+                    return Result.failure(fallbackError)
+                } finally {
+                    data.recycle()
+                    reply.recycle()
+                }
+            }
+
+            val fullDump = tmpFile.readText()
+            if (fullDump.isEmpty()) {
+                return Result.failure(IllegalStateException("SurfaceFlinger dump returned empty output"))
+            }
+
+            val outDir = getExternalFilesDir(null) ?: filesDir
+            val outFile = File(outDir, "sf_dump.txt")
+            outFile.writeText(fullDump)
+
+            val allLines = fullDump.lineSequence().toList()
+            val filteredLines = allLines
+                .filter { isInterestingSurfaceFlingerLine(it) }
+                .take(MAX_FILTERED_DUMP_LINES)
+
+            return Result.success(
+                DumpResult(
+                    savedPath = outFile.absolutePath,
+                    totalLines = allLines.size,
+                    filteredLineCount = filteredLines.size,
+                    filteredText = filteredLines.joinToString("\n"),
+                    method = methodUsed
+                )
+            )
+        } catch (e: Exception) {
+            return Result.failure(e)
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    private fun isInterestingSurfaceFlingerLine(line: String): Boolean {
+        val trimmed = line.trimStart()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.startsWith("Layer [") ||
+            trimmed.startsWith("Layer (") ||
+            trimmed.startsWith("+ ") ||
+            trimmed.startsWith("* ") ||
+            trimmed.startsWith("name=", ignoreCase = true) ||
+            trimmed.startsWith("Layer name", ignoreCase = true)
+        ) {
+            return true
+        }
+        return SF_FILTER_KEYWORDS.any { keyword -> line.contains(keyword, ignoreCase = true) }
+    }
+
+    private fun copyFilteredDumpToClipboard() {
+        if (lastFilteredDump.isEmpty()) {
+            status.text = "No filtered SurfaceFlinger dump to copy yet."
+            return
+        }
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            status.text = "Clipboard service unavailable."
+            return
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("SurfaceFlinger dump", lastFilteredDump))
+        status.text = "Copied filtered SurfaceFlinger dump to clipboard."
+    }
+
     companion object {
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1
+        private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 2
+        private const val SF_DUMP_DELAY_MS = 10_000L
+        private const val MAX_FILTERED_DUMP_LINES = 400
+        private val SF_FILTER_KEYWORDS = arrayOf(
+            "com.amazon",
+            "avod",
+            "dataspace",
+            "composition",
+            "DEVICE",
+            "CLIENT",
+            "isSecure",
+            "protected",
+            "colorTransform",
+            "hwc",
+            "SurfaceView"
+        )
         private const val SHELL_COMMAND_TRANSACTION =
             ('_'.code shl 24) or ('C'.code shl 16) or ('M'.code shl 8) or 'D'.code
     }
