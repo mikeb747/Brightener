@@ -240,12 +240,13 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(overlayOpacityLabel)
 
-        val initialOverlayPct = (OverlayService.currentOpacity * 100f).toInt().coerceIn(0, 50)
+        val initialOverlayPct = (OverlayService.loadSavedOpacity(this) * 100f).toInt().coerceIn(0, 50)
         overlayOpacity = initialOverlayPct / 100f
         updateOverlayOpacityLabel(initialOverlayPct)
 
         overlayOpacityBar = slider(max = 50, initial = initialOverlayPct) { pct ->
             overlayOpacity = pct / 100f
+            OverlayService.saveOpacity(this, overlayOpacity)
             updateOverlayOpacityLabel(pct)
             if (OverlayService.isRunning) {
                 updateRunningOverlayOpacity(overlayOpacity)
@@ -826,7 +827,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncOverlayUiState() {
         setOverlaySwitchChecked(OverlayService.isRunning)
-        val pct = (OverlayService.currentOpacity * 100f).toInt().coerceIn(0, 50)
+        val pct = (OverlayService.loadSavedOpacity(this) * 100f).toInt().coerceIn(0, 50)
         overlayOpacity = pct / 100f
         overlayOpacityBar.progress = pct
         updateOverlayOpacityLabel(pct)

@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
@@ -14,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.service.quicksettings.TileService
 import android.view.View
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -42,6 +45,7 @@ class OverlayService : Service() {
                 cancelPendingNotificationUpdate()
                 removeOverlayView()
                 isRunning = false
+                requestTileRefresh()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -77,6 +81,7 @@ class OverlayService : Service() {
             ACTION_SET_OPACITY -> {
                 val opacity = intent.getFloatExtra(EXTRA_OPACITY, currentOpacity).coerceIn(0f, MAX_OPACITY)
                 currentOpacity = opacity
+                saveOpacity(this, opacity)
                 applyOverlayOpacity(opacity)
                 if (isRunning) {
                     scheduleNotificationUpdate(opacity)
@@ -86,12 +91,14 @@ class OverlayService : Service() {
 
             ACTION_START, null -> {
                 cancelKeepAliveTimer()
-                val opacity = intent?.getFloatExtra(EXTRA_OPACITY, currentOpacity)
-                    ?.coerceIn(0f, MAX_OPACITY) ?: currentOpacity
+                val opacity = intent?.getFloatExtra(EXTRA_OPACITY, loadSavedOpacity(this))
+                    ?.coerceIn(0f, MAX_OPACITY) ?: loadSavedOpacity(this)
                 currentOpacity = opacity
+                saveOpacity(this, opacity)
 
                 if (!Settings.canDrawOverlays(this)) {
                     isRunning = false
+                    requestTileRefresh()
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -99,6 +106,7 @@ class OverlayService : Service() {
                 startInForeground(buildNotification(opacity))
                 ensureOverlayView(opacity)
                 isRunning = true
+                requestTileRefresh()
                 return START_STICKY
             }
         }
@@ -110,7 +118,17 @@ class OverlayService : Service() {
         cancelPendingNotificationUpdate()
         removeOverlayView()
         isRunning = false
+        requestTileRefresh()
         super.onDestroy()
+    }
+
+    private fun requestTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, OverlayTileService::class.java)
+            )
+        }
     }
 
     private fun cancelKeepAliveTimer() {
@@ -129,6 +147,7 @@ class OverlayService : Service() {
             pendingNotificationUpdate = null
             if (isRunning) {
                 updateNotification(opacity)
+                requestTileRefresh()
             }
         }
         pendingNotificationUpdate = task
@@ -173,7 +192,7 @@ class OverlayService : Service() {
 
         val pct = (opacity * 100f).toInt()
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setSmallIcon(R.drawable.ic_tile_black_lift)
             .setContentTitle("Black-lift overlay active")
             .setContentText(String.format(Locale.US, "Opacity: %d%% (tap to adjust)", pct))
             .setOngoing(true)
@@ -194,7 +213,7 @@ class OverlayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setSmallIcon(R.drawable.ic_tile_black_lift)
             .setContentTitle("SurfaceFlinger dump armed")
             .setContentText("Switch to Prime Video and play — dumping in 10 s")
             .setOngoing(true)
@@ -297,6 +316,8 @@ class OverlayService : Service() {
 
         private const val CHANNEL_ID = "brightener_overlay_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val PREFS_NAME = "brightener_prefs"
+        private const val KEY_OVERLAY_OPACITY = "overlay_opacity"
 
         @Volatile
         var isRunning: Boolean = false
@@ -305,5 +326,22 @@ class OverlayService : Service() {
         @Volatile
         var currentOpacity: Float = DEFAULT_OPACITY
             private set
+
+        fun loadSavedOpacity(context: Context): Float {
+            val saved = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getFloat(KEY_OVERLAY_OPACITY, DEFAULT_OPACITY)
+                .coerceIn(0f, MAX_OPACITY)
+            currentOpacity = saved
+            return saved
+        }
+
+        fun saveOpacity(context: Context, opacity: Float) {
+            val clamped = opacity.coerceIn(0f, MAX_OPACITY)
+            currentOpacity = clamped
+            context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_OVERLAY_OPACITY, clamped)
+                .apply()
+        }
     }
 }
