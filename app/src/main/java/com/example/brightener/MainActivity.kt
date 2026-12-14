@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var authorizeButton: Button
     private lateinit var status: TextView
     private lateinit var forceSdrSwitch: SwitchCompat
+    private lateinit var nightReadingStatusText: TextView
     private lateinit var brightnessLabel: TextView
     private lateinit var brightnessBar: SeekBar
     private lateinit var overlaySwitch: SwitchCompat
@@ -152,8 +153,32 @@ class MainActivity : AppCompatActivity() {
         root.addView(TextView(this).apply {
             text = "Stops YouTube, Prime Video & Netflix from switching to dim HDR. Reopen or reload the video after toggling."
             textSize = 12f
-            setPadding(0, 0, 0, sectionGap)
+            setPadding(0, 0, 0, smallGap)
         })
+
+        nightReadingStatusText = TextView(this).apply {
+            text = "Night Light / Reading Mode: checking..."
+            textSize = 12f
+        }
+        root.addView(nightReadingStatusText)
+
+        val nightReadingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, sectionGap)
+        }
+        nightReadingRow.addView(Button(this).apply {
+            text = "Disable Night & Reading"
+            setOnClickListener {
+                disableNightLightAndReadingMode()
+            }
+        })
+        nightReadingRow.addView(Button(this).apply {
+            text = "Restore"
+            setOnClickListener {
+                restoreNightLightAndReadingMode()
+            }
+        })
+        root.addView(nightReadingRow)
 
         brightnessLabel = TextView(this).apply {
             text = "Display brightness: 100%"
@@ -449,6 +474,138 @@ class MainActivity : AppCompatActivity() {
                 updatingForceSdrSwitch = false
             }
         }
+        refreshNightReadingStatusAsync()
+    }
+
+    private fun refreshNightReadingStatusAsync() {
+        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        ioExecutor.execute {
+            val nightAct = readSettingBlocking("secure", "night_display_activated")
+            val nightAuto = readSettingBlocking("secure", "night_display_auto_mode")
+            val paperMode = readSettingBlocking("system", "screen_paper_mode_enabled")
+            val hasSnapshot = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(KEY_NIGHT_READING_SAVED, false)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val nightText = if (nightAct == "1") "ON" else "off"
+                val autoText = when (nightAuto) {
+                    "1" -> "custom schedule"
+                    "2" -> "sunset-sunrise"
+                    else -> "off"
+                }
+                val paperText = if (paperMode == "1") "ON" else "off"
+                val savedNote = if (hasSnapshot) " (backup saved)" else ""
+                nightReadingStatusText.text =
+                    "Night Light: $nightText (auto: $autoText) | Reading Mode: $paperText$savedNote"
+            }
+        }
+    }
+
+    private fun disableNightLightAndReadingMode() {
+        if (!Shizuku.pingBinder()) {
+            status.text = "Shizuku is not running"
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            status.text = "Grant Shizuku permission, then try again"
+            return
+        }
+        ioExecutor.execute {
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_NIGHT_READING_SAVED, false)) {
+                val origNightAct = readSettingBlocking("secure", "night_display_activated")
+                val origNightAuto = readSettingBlocking("secure", "night_display_auto_mode")
+                val origPaper = readSettingBlocking("system", "screen_paper_mode_enabled")
+                prefs.edit()
+                    .putBoolean(KEY_NIGHT_READING_SAVED, true)
+                    .putString(KEY_ORIG_NIGHT_ACTIVATED, origNightAct)
+                    .putString(KEY_ORIG_NIGHT_AUTO_MODE, origNightAuto)
+                    .putString(KEY_ORIG_PAPER_MODE, origPaper)
+                    .apply()
+            }
+
+            val r1 = runServiceShellCommandBlocking(
+                "settings",
+                arrayOf("put", "secure", "night_display_activated", "0")
+            )
+            val r2 = runServiceShellCommandBlocking(
+                "settings",
+                arrayOf("put", "secure", "night_display_auto_mode", "0")
+            )
+            val r3 = runServiceShellCommandBlocking(
+                "settings",
+                arrayOf("put", "system", "screen_paper_mode_enabled", "0")
+            )
+
+            val firstFailure = listOf(r1, r2, r3).firstOrNull { it.isFailure }?.exceptionOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                status.text = if (firstFailure == null) {
+                    "Night Light & Reading Mode disabled (previous state saved for Restore)."
+                } else {
+                    "Disable Night/Reading error: ${firstFailure.message}"
+                }
+                refreshNightReadingStatusAsync()
+            }
+        }
+    }
+
+    private fun restoreNightLightAndReadingMode() {
+        if (!Shizuku.pingBinder()) {
+            status.text = "Shizuku is not running"
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            status.text = "Grant Shizuku permission, then try again"
+            return
+        }
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_NIGHT_READING_SAVED, false)) {
+            status.text = "No saved Night Light / Reading Mode state to restore yet."
+            return
+        }
+        val origNightAct = prefs.getString(KEY_ORIG_NIGHT_ACTIVATED, null)
+        val origNightAuto = prefs.getString(KEY_ORIG_NIGHT_AUTO_MODE, null)
+        val origPaper = prefs.getString(KEY_ORIG_PAPER_MODE, null)
+
+        ioExecutor.execute {
+            val r1 = restoreSettingBlocking("secure", "night_display_auto_mode", origNightAuto)
+            val r2 = restoreSettingBlocking("secure", "night_display_activated", origNightAct)
+            val r3 = restoreSettingBlocking("system", "screen_paper_mode_enabled", origPaper)
+            val firstFailure = listOf(r1, r2, r3).firstOrNull { it.isFailure }?.exceptionOrNull()
+            if (firstFailure == null) {
+                prefs.edit().putBoolean(KEY_NIGHT_READING_SAVED, false).apply()
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                status.text = if (firstFailure == null) {
+                    "Restored previous Night Light & Reading Mode settings."
+                } else {
+                    "Restore Night/Reading error: ${firstFailure.message}"
+                }
+                refreshNightReadingStatusAsync()
+            }
+        }
+    }
+
+    private fun readSettingBlocking(namespace: String, key: String): String? {
+        val raw = runServiceShellCommandBlocking("settings", arrayOf("get", namespace, key))
+            .getOrNull()
+            ?.trim()
+        return if (raw.isNullOrEmpty() || raw == "null") null else raw
+    }
+
+    private fun restoreSettingBlocking(namespace: String, key: String, value: String?): Result<String> {
+        val args = if (value == null) {
+            arrayOf("delete", namespace, key)
+        } else {
+            arrayOf("put", namespace, key, value)
+        }
+        return runServiceShellCommandBlocking("settings", args)
     }
 
     private fun setForceSdr(disableHdr: Boolean) {
@@ -995,6 +1152,11 @@ class MainActivity : AppCompatActivity() {
 
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1
         private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 2
+        private const val PREFS_NAME = "brightener_prefs"
+        private const val KEY_NIGHT_READING_SAVED = "night_reading_saved"
+        private const val KEY_ORIG_NIGHT_ACTIVATED = "orig_night_activated"
+        private const val KEY_ORIG_NIGHT_AUTO_MODE = "orig_night_auto_mode"
+        private const val KEY_ORIG_PAPER_MODE = "orig_paper_mode"
         private const val SF_DUMP_DELAY_MS = 10_000L
         private const val MAX_FILTERED_DUMP_LINES = 400
         private val SF_FILTER_KEYWORDS = arrayOf(
