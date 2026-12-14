@@ -10,7 +10,9 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
@@ -18,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import java.util.Locale
 
 class OverlayService : Service() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var stopKeepAliveRunnable: Runnable? = null
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
 
@@ -32,10 +36,38 @@ class OverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                cancelKeepAliveTimer()
                 removeOverlayView()
                 isRunning = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_KEEP_ALIVE_FOR_DUMP -> {
+                val durationMs = intent.getLongExtra(EXTRA_KEEP_ALIVE_MS, 15_000L)
+                if (!isRunning) {
+                    startInForeground(buildDumpNotification())
+                    cancelKeepAliveTimer()
+                    val runnable = Runnable {
+                        stopKeepAliveRunnable = null
+                        if (!isRunning) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
+                    }
+                    stopKeepAliveRunnable = runnable
+                    mainHandler.postDelayed(runnable, durationMs)
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_STOP_KEEP_ALIVE -> {
+                cancelKeepAliveTimer()
+                if (!isRunning) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
 
@@ -50,6 +82,7 @@ class OverlayService : Service() {
             }
 
             ACTION_START, null -> {
+                cancelKeepAliveTimer()
                 val opacity = intent?.getFloatExtra(EXTRA_OPACITY, currentOpacity)
                     ?.coerceIn(0f, MAX_OPACITY) ?: currentOpacity
                 currentOpacity = opacity
@@ -60,7 +93,7 @@ class OverlayService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startInForeground(opacity)
+                startInForeground(buildNotification(opacity))
                 ensureOverlayView(opacity)
                 isRunning = true
                 return START_STICKY
@@ -70,9 +103,15 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        cancelKeepAliveTimer()
         removeOverlayView()
         isRunning = false
         super.onDestroy()
+    }
+
+    private fun cancelKeepAliveTimer() {
+        stopKeepAliveRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopKeepAliveRunnable = null
     }
 
     private fun ensureNotificationChannel() {
@@ -123,8 +162,27 @@ class OverlayService : Service() {
             .build()
     }
 
-    private fun startInForeground(opacity: Float) {
-        val notification = buildNotification(opacity)
+    private fun buildDumpNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            2,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("SurfaceFlinger dump armed")
+            .setContentText("Switch to Prime Video and play — dumping in 10 s")
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openPendingIntent)
+            .build()
+    }
+
+    private fun startInForeground(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -186,7 +244,10 @@ class OverlayService : Service() {
         const val ACTION_START = "com.example.brightener.action.OVERLAY_START"
         const val ACTION_STOP = "com.example.brightener.action.OVERLAY_STOP"
         const val ACTION_SET_OPACITY = "com.example.brightener.action.OVERLAY_SET_OPACITY"
+        const val ACTION_KEEP_ALIVE_FOR_DUMP = "com.example.brightener.action.KEEP_ALIVE_FOR_DUMP"
+        const val ACTION_STOP_KEEP_ALIVE = "com.example.brightener.action.STOP_KEEP_ALIVE"
         const val EXTRA_OPACITY = "com.example.brightener.extra.OPACITY"
+        const val EXTRA_KEEP_ALIVE_MS = "com.example.brightener.extra.KEEP_ALIVE_MS"
 
         const val DEFAULT_OPACITY = 0.15f
         const val MAX_OPACITY = 0.50f

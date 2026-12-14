@@ -372,6 +372,7 @@ class MainActivity : AppCompatActivity() {
         refreshShizukuState()
         syncCurrentDisplayState()
         syncOverlayUiState()
+        syncSavedDumpUiState()
     }
 
     override fun onDestroy() {
@@ -753,6 +754,18 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun syncSavedDumpUiState() {
+        val savedFiltered = cachedFilteredDump
+        if (savedFiltered.isNotEmpty() && lastFilteredDump != savedFiltered) {
+            lastFilteredDump = savedFiltered
+            dumpOutputText.text = savedFiltered
+        }
+        val savedStatus = cachedDumpStatus
+        if (savedStatus != null && pendingDumpRunnable == null) {
+            status.text = savedStatus
+        }
+    }
+
     private fun scheduleSurfaceFlingerDump() {
         if (!Shizuku.pingBinder()) {
             status.text = "Shizuku is not running"
@@ -765,7 +778,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         pendingDumpRunnable?.let { mainHandler.removeCallbacks(it) }
+        cachedDumpStatus = null
         status.text = "Switch to Prime Video and play the video now..."
+
+        // Keep process in foreground so HyperOS does not freeze the 10 s timer when Prime Video is fullscreen.
+        val keepAliveIntent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_KEEP_ALIVE_FOR_DUMP
+            putExtra(OverlayService.EXTRA_KEEP_ALIVE_MS, SF_DUMP_DELAY_MS + 10_000L)
+        }
+        runCatching { ContextCompat.startForegroundService(this, keepAliveIntent) }
 
         val task = Runnable {
             pendingDumpRunnable = null
@@ -775,30 +796,39 @@ class MainActivity : AppCompatActivity() {
         mainHandler.postDelayed(task, SF_DUMP_DELAY_MS)
     }
 
+    private fun stopDumpKeepAlive() {
+        if (!OverlayService.isRunning) {
+            val stopIntent = Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_STOP_KEEP_ALIVE
+            }
+            runCatching { startService(stopIntent) }
+        }
+    }
+
     private fun runSurfaceFlingerDumpAsync() {
         if (!Shizuku.pingBinder()) {
-            status.text = "Dump failed: Shizuku is not running"
+            stopDumpKeepAlive()
+            val msg = "Dump failed: Shizuku is not running"
+            cachedDumpStatus = msg
+            status.text = msg
             return
         }
         if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-            status.text = "Dump failed: Shizuku permission not granted"
+            stopDumpKeepAlive()
+            val msg = "Dump failed: Shizuku permission not granted"
+            cachedDumpStatus = msg
+            status.text = msg
             return
         }
 
         ioExecutor.execute {
             val result = performSurfaceFlingerDumpBlocking()
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                stopDumpKeepAlive()
                 result
                     .onSuccess { dumpResult ->
-                        lastFilteredDump = dumpResult.filteredText
-                        dumpOutputText.text = if (dumpResult.filteredText.isEmpty()) {
-                            "(No matching lines found in ${dumpResult.totalLines} total lines)"
-                        } else {
-                            dumpResult.filteredText
-                        }
-                        status.text = String.format(
+                        cachedFilteredDump = dumpResult.filteredText
+                        val doneMsg = String.format(
                             Locale.US,
                             "Dump saved (%s): %d/%d lines -> %s",
                             dumpResult.method,
@@ -806,9 +836,21 @@ class MainActivity : AppCompatActivity() {
                             dumpResult.totalLines,
                             dumpResult.savedPath
                         )
+                        cachedDumpStatus = doneMsg
+                        if (!isFinishing && !isDestroyed) {
+                            lastFilteredDump = dumpResult.filteredText
+                            dumpOutputText.text = dumpResult.filteredText.ifEmpty {
+                                "(No matching lines found in ${dumpResult.totalLines} total lines)"
+                            }
+                            status.text = doneMsg
+                        }
                     }
                     .onFailure { e ->
-                        status.text = "SurfaceFlinger dump failed: ${e.javaClass.simpleName}: ${e.message}"
+                        val errMsg = "SurfaceFlinger dump failed: ${e.javaClass.simpleName}: ${e.message}"
+                        cachedDumpStatus = errMsg
+                        if (!isFinishing && !isDestroyed) {
+                            status.text = errMsg
+                        }
                     }
             }
         }
@@ -828,11 +870,14 @@ class MainActivity : AppCompatActivity() {
 
         val wrapped = ShizukuBinderWrapper(sfBinder)
         val tmpFile = File.createTempFile("sf_dump_", ".txt", cacheDir)
-        var methodUsed = "binder.dump"
-        var dumpError: Throwable? = null
+        var methodUsed = "DUMP_TRANSACTION"
+        var transactError: Throwable? = null
 
         try {
-            // Primary attempt: binder.dump() through ShizukuBinderWrapper
+            // ShizukuBinderWrapper only routes transact() through Shizuku (UID 2000);
+            // binder.dump() bypasses Shizuku and runs as our app UID (causing Permission Denial).
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
             try {
                 ParcelFileDescriptor.open(
                     tmpFile,
@@ -840,17 +885,26 @@ class MainActivity : AppCompatActivity() {
                         ParcelFileDescriptor.MODE_READ_WRITE or
                         ParcelFileDescriptor.MODE_TRUNCATE
                 ).use { pfd ->
-                    wrapped.dump(pfd.fileDescriptor, arrayOf())
+                    data.writeFileDescriptor(pfd.fileDescriptor)
+                    data.writeStringArray(arrayOf())
+                    val ok = wrapped.transact(IBinder.DUMP_TRANSACTION, data, reply, 0)
+                    if (reply.dataSize() > 0) {
+                        reply.readException()
+                    }
+                    if (!ok) {
+                        transactError = IllegalStateException("SurfaceFlinger DUMP_TRANSACTION returned false")
+                    }
                 }
             } catch (t: Throwable) {
-                dumpError = t
+                transactError = t
+            } finally {
+                data.recycle()
+                reply.recycle()
             }
 
-            // Fallback: manual transact with IBinder.DUMP_TRANSACTION
-            if (dumpError != null || tmpFile.length() == 0L) {
-                methodUsed = "DUMP_TRANSACTION"
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
+            // Fallback to binder.dump() if manual DUMP_TRANSACTION produced nothing
+            if (transactError != null || tmpFile.length() == 0L) {
+                methodUsed = "binder.dump"
                 try {
                     ParcelFileDescriptor.open(
                         tmpFile,
@@ -858,31 +912,22 @@ class MainActivity : AppCompatActivity() {
                             ParcelFileDescriptor.MODE_READ_WRITE or
                             ParcelFileDescriptor.MODE_TRUNCATE
                     ).use { pfd ->
-                        data.writeFileDescriptor(pfd.fileDescriptor)
-                        data.writeStringArray(arrayOf())
-                        val ok = wrapped.transact(IBinder.DUMP_TRANSACTION, data, reply, 0)
-                        reply.readException()
-                        if (!ok) {
-                            val primaryMsg = dumpError?.let { " (dump() error: ${it.message})" } ?: ""
-                            return Result.failure(
-                                IllegalStateException("SurfaceFlinger DUMP_TRANSACTION returned false$primaryMsg")
-                            )
-                        }
+                        wrapped.dump(pfd.fileDescriptor, arrayOf())
                     }
                 } catch (fallbackError: Throwable) {
-                    if (dumpError != null) {
-                        fallbackError.addSuppressed(dumpError)
-                    }
+                    transactError?.let { fallbackError.addSuppressed(it) }
                     return Result.failure(fallbackError)
-                } finally {
-                    data.recycle()
-                    reply.recycle()
                 }
             }
 
             val fullDump = tmpFile.readText()
             if (fullDump.isEmpty()) {
-                return Result.failure(IllegalStateException("SurfaceFlinger dump returned empty output"))
+                return Result.failure(
+                    transactError ?: IllegalStateException("SurfaceFlinger dump returned empty output")
+                )
+            }
+            if (fullDump.trimStart().startsWith("Permission Denial:", ignoreCase = true)) {
+                return Result.failure(SecurityException(fullDump.trim()))
             }
 
             val outDir = getExternalFilesDir(null) ?: filesDir
@@ -891,8 +936,10 @@ class MainActivity : AppCompatActivity() {
 
             val allLines = fullDump.lineSequence().toList()
             val filteredLines = allLines
+                .asSequence()
                 .filter { isInterestingSurfaceFlingerLine(it) }
                 .take(MAX_FILTERED_DUMP_LINES)
+                .toList()
 
             return Result.success(
                 DumpResult(
@@ -940,6 +987,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        @Volatile
+        private var cachedFilteredDump: String = ""
+
+        @Volatile
+        private var cachedDumpStatus: String? = null
+
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1
         private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 2
         private const val SF_DUMP_DELAY_MS = 10_000L
