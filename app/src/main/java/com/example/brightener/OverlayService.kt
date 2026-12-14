@@ -22,8 +22,10 @@ import java.util.Locale
 class OverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var stopKeepAliveRunnable: Runnable? = null
+    private var pendingNotificationUpdate: Runnable? = null
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,6 +39,7 @@ class OverlayService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 cancelKeepAliveTimer()
+                cancelPendingNotificationUpdate()
                 removeOverlayView()
                 isRunning = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -74,9 +77,9 @@ class OverlayService : Service() {
             ACTION_SET_OPACITY -> {
                 val opacity = intent.getFloatExtra(EXTRA_OPACITY, currentOpacity).coerceIn(0f, MAX_OPACITY)
                 currentOpacity = opacity
-                overlayView?.alpha = opacity
+                applyOverlayOpacity(opacity)
                 if (isRunning) {
-                    updateNotification(opacity)
+                    scheduleNotificationUpdate(opacity)
                 }
                 return START_STICKY
             }
@@ -104,6 +107,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         cancelKeepAliveTimer()
+        cancelPendingNotificationUpdate()
         removeOverlayView()
         isRunning = false
         super.onDestroy()
@@ -112,6 +116,23 @@ class OverlayService : Service() {
     private fun cancelKeepAliveTimer() {
         stopKeepAliveRunnable?.let { mainHandler.removeCallbacks(it) }
         stopKeepAliveRunnable = null
+    }
+
+    private fun cancelPendingNotificationUpdate() {
+        pendingNotificationUpdate?.let { mainHandler.removeCallbacks(it) }
+        pendingNotificationUpdate = null
+    }
+
+    private fun scheduleNotificationUpdate(opacity: Float) {
+        cancelPendingNotificationUpdate()
+        val task = Runnable {
+            pendingNotificationUpdate = null
+            if (isRunning) {
+                updateNotification(opacity)
+            }
+        }
+        pendingNotificationUpdate = task
+        mainHandler.postDelayed(task, 400L)
     }
 
     private fun ensureNotificationChannel() {
@@ -202,13 +223,19 @@ class OverlayService : Service() {
     private fun ensureOverlayView(opacity: Float) {
         val existing = overlayView
         if (existing != null) {
-            existing.alpha = opacity
+            applyOverlayOpacity(opacity)
             return
         }
 
+        // Static opaque white buffer + hardware plane alpha (params.alpha):
+        // - RGB_565 halves DPU memory bandwidth vs RGBA_8888 (13.6 MB vs 27.3 MB at 3200x2136).
+        // - params.alpha updates HWC plane alpha directly with zero view redraws / buffer swaps.
+        // - REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE avoids fighting video refresh-rate matching.
         val view = View(this).apply {
             setBackgroundColor(Color.WHITE)
-            alpha = opacity
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE
+            }
         }
 
         val params = WindowManager.LayoutParams(
@@ -219,8 +246,11 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
+            PixelFormat.RGB_565
         ).apply {
+            alpha = opacity
+            windowAnimations = 0
+            preferredRefreshRate = 0f
             layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             } else {
@@ -230,11 +260,24 @@ class OverlayService : Service() {
 
         windowManager?.addView(view, params)
         overlayView = view
+        overlayParams = params
+    }
+
+    private fun applyOverlayOpacity(opacity: Float) {
+        val view = overlayView ?: return
+        val params = overlayParams ?: return
+        if (params.alpha != opacity) {
+            params.alpha = opacity
+            runCatching {
+                windowManager?.updateViewLayout(view, params)
+            }
+        }
     }
 
     private fun removeOverlayView() {
         val view = overlayView ?: return
         overlayView = null
+        overlayParams = null
         runCatching {
             windowManager?.removeViewImmediate(view)
         }
@@ -249,7 +292,7 @@ class OverlayService : Service() {
         const val EXTRA_OPACITY = "com.example.brightener.extra.OPACITY"
         const val EXTRA_KEEP_ALIVE_MS = "com.example.brightener.extra.KEEP_ALIVE_MS"
 
-        const val DEFAULT_OPACITY = 0.15f
+        const val DEFAULT_OPACITY = 0.10f
         const val MAX_OPACITY = 0.50f
 
         private const val CHANNEL_ID = "brightener_overlay_channel"
