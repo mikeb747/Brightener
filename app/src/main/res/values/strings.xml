@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Brightener</string>
+    <string name="widget_black_lift_description">Quick black-lift overlay presets (5%, 10%, 12%, 15%, Off)</string>
 </resources>

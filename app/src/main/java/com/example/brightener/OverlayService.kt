@@ -129,6 +129,9 @@ class OverlayService : Service() {
                 ComponentName(this, OverlayTileService::class.java)
             )
         }
+        runCatching {
+            OverlayWidgetProvider.updateAllWidgets(this)
+        }
     }
 
     private fun cancelKeepAliveTimer() {
